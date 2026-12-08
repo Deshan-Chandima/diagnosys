@@ -1,0 +1,5 @@
+psutil>=5.9.8
+matplotlib>=3.8.0
+customtkinter>=5.2.2
+pywin32>=306
+wmi>=1.5.1
