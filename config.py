@@ -15,17 +15,21 @@ TELEMETRY_CSV = LOGS_DIR / "telemetry.csv"
 EVENTS_LOG = LOGS_DIR / "events.log"
 
 # Sampling & retention
-SAMPLE_INTERVAL_SEC = 1.0
+SAMPLE_INTERVAL_SEC = 2.0
+PROC_SCAN_INTERVAL_SEC = 3.0   # Minimum seconds between psutil.process_iter scans
+CSV_FLUSH_INTERVAL_SEC = 5.0   # Batch-flush CSV rows to reduce disk writes
+SENSOR_POLL_INTERVAL_SEC = 3.0 # Poll nvidia-smi / WMI thermal sensors every 3s
 MAX_CSV_ROWS = 20000
-CSV_ROTATE_CHECK_EVERY = 300  # Check row count every 300 ticks (~5 min) to minimize disk I/O
+CSV_ROTATE_CHECK_EVERY = 300  # Check row count every 300 ticks to minimize disk I/O
 
 # Incident snapshot window (seconds before and after trigger)
 INCIDENT_PRE_SEC = 30
 INCIDENT_POST_SEC = 10
-RING_BUFFER_SEC = 60  # Keep 60s of telemetry in memory
+INCIDENT_COOLDOWN_SEC = 60.0  # Cooldown between automatic incident dumps (manual marks bypass)
+RING_BUFFER_SEC = 60  # Keep 60 samples in memory
 
 # Auto-freeze / anomaly detection thresholds
-LOOP_STALL_SEC = 2.5          # 1-second loop delayed > 2.5s
+LOOP_STALL_SEC = 4.0          # Telemetry loop delayed > 4.0s (2x sample interval)
 DISK_QUEUE_THRESHOLD = 5.0    # Current Disk Queue Length > 5
 DISK_LATENCY_MS_THRESHOLD = 500.0  # Avg. Disk sec/Read or Write > 500 ms
 RAM_STARVATION_MB = 400.0     # Available RAM < 400 MB

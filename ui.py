@@ -563,7 +563,7 @@ class DashboardApp:
             font=("Segoe UI", 12),
         )
         self._pulse_lbl.pack(side="left", padx=(0, 8))
-        Tooltip(self._pulse_lbl, "Live telemetry monitor is running and sampling every second.")
+        Tooltip(self._pulse_lbl, "Live telemetry monitor is running and sampling every 2 seconds.")
 
         tk.Label(
             title_row,
@@ -817,7 +817,7 @@ class DashboardApp:
 
         tk.Label(
             charts_panel,
-            text="LIVE PERFORMANCE HISTORY (LAST 60 SECONDS)",
+            text="LIVE PERFORMANCE HISTORY (LAST 60 SAMPLES)",
             bg=THEME["panel"],
             fg=THEME["muted"],
             font=("Segoe UI", 8, "bold"),

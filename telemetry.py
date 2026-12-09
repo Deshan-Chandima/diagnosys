@@ -19,18 +19,22 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 import psutil
 
 from config import (
+    CSV_FLUSH_INTERVAL_SEC,
     CSV_ROTATE_CHECK_EVERY,
     DISK_LATENCY_MS_THRESHOLD,
     DISK_QUEUE_THRESHOLD,
     DPC_SPIKE_PCT,
+    INCIDENT_COOLDOWN_SEC,
     INCIDENT_POST_SEC,
     INCIDENT_PRE_SEC,
     INCIDENTS_DIR,
     LOOP_STALL_SEC,
     MAX_CSV_ROWS,
+    PROC_SCAN_INTERVAL_SEC,
     RAM_STARVATION_MB,
     RING_BUFFER_SEC,
     SAMPLE_INTERVAL_SEC,
+    SENSOR_POLL_INTERVAL_SEC,
     TELEMETRY_CSV,
     ensure_directories,
 )
@@ -507,7 +511,7 @@ class HardwareSensorPoller:
                         self._data.update(updates)
 
                 elapsed = time.perf_counter() - t0
-                wait_s = max(0.2, 1.0 - elapsed)
+                wait_s = max(0.5, SENSOR_POLL_INTERVAL_SEC - elapsed)
                 self._stop_event.wait(wait_s)
         finally:
             if com_init:
@@ -549,11 +553,23 @@ class TelemetryEngine:
 
         # Active post-incident capture window (to collect +10s after trigger)
         self._active_capture: Optional[Dict[str, Any]] = None
+        self._last_auto_incident_epoch: float = 0.0
 
-        # Per-process previous disk I/O counters for delta MB/s calculation
+        # Per-process previous disk I/O counters for delta MB/s calculation (throttled to PROC_SCAN_INTERVAL_SEC)
         self._prev_proc_io: Dict[int, Tuple[int, int]] = {}
         self._prev_proc_ts: float = time.perf_counter()
+        self._last_proc_scan_ts: float = 0.0
+        self._cached_top_procs: Tuple[str, str, str, Dict[str, List[Dict[str, Any]]]] = (
+            "Idle",
+            "Idle",
+            "N/A",
+            {"disk": [], "cpu": [], "ram": []},
+        )
         self._cpu_count = psutil.cpu_count(logical=True) or 1
+
+        # Buffered CSV rows flushed periodically to reduce disk I/O
+        self._csv_buffer: List[List[Any]] = []
+        self._last_csv_flush_ts: float = time.perf_counter()
 
         self._callbacks: List[Callable[[Dict[str, Any]], None]] = []
         self._csv_columns = self._build_csv_columns()
@@ -685,16 +701,36 @@ class TelemetryEngine:
         )
         self._thread.start()
 
+    def _flush_csv(self) -> None:
+        if not self._csv_buffer:
+            return
+        rows_to_write = self._csv_buffer
+        self._csv_buffer = []
+        try:
+            with open(TELEMETRY_CSV, "a", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerows(rows_to_write)
+            self.csv_row_count += len(rows_to_write)
+            self._last_csv_flush_ts = time.perf_counter()
+            if self.sample_count % CSV_ROTATE_CHECK_EVERY < len(rows_to_write):
+                self._rotate_csv_if_needed()
+        except Exception:
+            pass
+
     def stop(self) -> None:
         self._stop_event.set()
         self.sensors.stop()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.5)
+        self._flush_csv()
         self.pdh.close()
 
     # --- Top 3 Resource Consumers ---
     def _collect_top_processes(self) -> Tuple[str, str, str, Dict[str, List[Dict[str, Any]]]]:
         now = time.perf_counter()
+        if self._last_proc_scan_ts > 0.0 and (now - self._last_proc_scan_ts) < PROC_SCAN_INTERVAL_SEC:
+            return self._cached_top_procs
+        self._last_proc_scan_ts = now
         dt = max(now - self._prev_proc_ts, 0.2)
         new_io: Dict[int, Tuple[int, int]] = {}
 
@@ -753,7 +789,8 @@ class TelemetryEngine:
             "cpu": [{"name": n, "pid": p, "pct": round(v, 1)} for v, n, p in cpu_top],
             "ram": [{"name": n, "pid": p, "mb": round(v, 1)} for v, n, p in ram_top],
         }
-        return disk_str, cpu_str, ram_str, structured
+        self._cached_top_procs = (disk_str, cpu_str, ram_str, structured)
+        return self._cached_top_procs
 
     # --- Anomaly Detection & Snapshot Management ---
     def _detect_anomalies(
@@ -773,7 +810,9 @@ class TelemetryEngine:
 
         if loop_delta > LOOP_STALL_SEC:
             flags.append("LOOP_STALL")
-            reasons.append(f"Telemetry 1s loop delayed by {loop_delta:.2f}s (> {LOOP_STALL_SEC}s)")
+            reasons.append(
+                f"Telemetry {SAMPLE_INTERVAL_SEC:.0f}s loop delayed by {loop_delta:.2f}s (> {LOOP_STALL_SEC}s)"
+            )
 
         for dkey, d in pdh_data.get("disks", {}).items():
             q = d.get("queue")
@@ -808,7 +847,10 @@ class TelemetryEngine:
     def _schedule_or_merge_incident(
         self, epoch: float, flags: List[str], reasons: List[str]
     ) -> None:
+        is_manual = "USER_FREEZE_MARKER" in flags
         if self._active_capture is None:
+            if not is_manual and (epoch - self._last_auto_incident_epoch) < INCIDENT_COOLDOWN_SEC:
+                return
             self._active_capture = {
                 "trigger_epoch": epoch,
                 "trigger_time": datetime.fromtimestamp(epoch).isoformat(timespec="milliseconds"),
@@ -816,6 +858,8 @@ class TelemetryEngine:
                 "flags": list(flags),
                 "reasons": list(reasons),
             }
+            if not is_manual:
+                self._last_auto_incident_epoch = epoch
         else:
             for f in flags:
                 if f not in self._active_capture["flags"]:
@@ -978,19 +1022,13 @@ class TelemetryEngine:
                 self.sample_count += 1
                 callbacks = list(self._callbacks)
 
-            # Write CSV row
-            try:
-                with open(TELEMETRY_CSV, "a", newline="", encoding="utf-8") as f:
-                    writer = csv.writer(f)
-                    writer.writerow([
-                        "" if row.get(col) is None else row.get(col)
-                        for col in self._csv_columns
-                    ])
-                self.csv_row_count += 1
-                if self.sample_count % CSV_ROTATE_CHECK_EVERY == 0:
-                    self._rotate_csv_if_needed()
-            except Exception:
-                pass
+            # Buffer CSV row and flush periodically to minimize disk writes
+            self._csv_buffer.append([
+                "" if row.get(col) is None else row.get(col)
+                for col in self._csv_columns
+            ])
+            if (time.perf_counter() - self._last_csv_flush_ts) >= CSV_FLUSH_INTERVAL_SEC:
+                self._flush_csv()
 
             # Log anomaly & manage -30s / +10s incident capture
             if flags:
