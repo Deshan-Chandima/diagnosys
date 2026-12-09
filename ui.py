@@ -622,6 +622,21 @@ class DashboardApp:
             "Press this (or Ctrl+Shift+F12 anytime) when your PC stutters or freezes.\nIt saves a 40-second diagnostic snapshot (30s before + 10s after) so you can find the exact cause.",
         )
 
+        self.btn_reset = FlatButton(
+            actions,
+            text="↻  Reset Monitor",
+            command=self._on_reset_monitor,
+            bg="#0f766e",
+            hover="#0d9488",
+            padx=12,
+            pady=7,
+        )
+        self.btn_reset.pack(side="left", padx=(0, 8))
+        Tooltip(
+            self.btn_reset,
+            "Clear all live charts, counters, and event logs in the app and start monitoring fresh.\nSaved incident .json files are NOT deleted.",
+        )
+
         btn_logs = FlatButton(
             actions,
             text="Open Logs Folder",
@@ -1679,6 +1694,91 @@ class DashboardApp:
             bg=THEME["purple_bg"],
             fg="#e9d5ff",
             ms=4500,
+        )
+
+    def _on_reset_monitor(self) -> None:
+        """Clear all live app state (charts, cards, counters, event feed) without touching saved .json files."""
+        # Drain queued samples/events from the previous session
+        while True:
+            try:
+                self._sample_queue.get_nowait()
+            except queue.Empty:
+                break
+        while True:
+            try:
+                self._event_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        # Clear live event feed UI
+        self._clear_event_feed()
+        if self._event_search_var is not None:
+            self._event_search_var.set("")
+        self._set_event_filter("ALL")
+
+        # Reset engine in-memory session (saved .json files untouched)
+        if hasattr(self.engine, "reset_session"):
+            self.engine.reset_session()
+        self._last_known_incident_count = -1
+
+        # Reset rolling chart histories
+        for hist in (
+            self._hist_c_lat,
+            self._hist_d_lat,
+            self._hist_cpu,
+            self._hist_dpc,
+            self._hist_ram_gb,
+            self._hist_gpu_temp,
+        ):
+            hist.clear()
+            hist.extend([0.0] * self._hist_len)
+
+        self.line_c_lat.set_ydata(list(self._hist_c_lat))
+        self.line_d_lat.set_ydata(list(self._hist_d_lat))
+        self.ax_disk.set_ylim(0, 24.0)
+        self.line_cpu.set_ydata(list(self._hist_cpu))
+        self.line_dpc.set_ydata(list(self._hist_dpc))
+        self.line_ram.set_ydata(list(self._hist_ram_gb))
+        self.line_gpu_t.set_ydata(list(self._hist_gpu_temp))
+        self.canvas.draw_idle()
+
+        # Reset KPI cards & process bars
+        for card in (
+            self.card_c,
+            self.card_d,
+            self.card_ram,
+            self.card_temp,
+            self.card_pool,
+            self.card_dpc,
+            self.card_usb,
+            self.card_sys,
+        ):
+            card.set_data("--", "Waiting for fresh telemetry...", "muted", "RESET", 0.0)
+
+        for group in (self._disk_rows, self._cpu_rows, self._ram_rows):
+            for i, row in enumerate(group):
+                row.update_row("Idle" if i == 0 else "—", "", 0.0, False)
+
+        # Reset health banner
+        self.health_banner.configure(bg=THEME["ok_bg"], highlightbackground=THEME["ok"])
+        self._hb_left.configure(bg=THEME["ok_bg"])
+        self.health_title_lbl.configure(
+            text="Monitoring Restarted",
+            bg=THEME["ok_bg"],
+            fg=THEME["ok"],
+        )
+        self.health_desc_lbl.configure(
+            text="Live charts, counters, and event feed cleared. Collecting fresh telemetry now...",
+            bg=THEME["ok_bg"],
+        )
+
+        self._switch_tab("monitor")
+        self.btn_reset.flash_text("✓  Reset Done!", 1600)
+        self._show_toast(
+            "Session cleared! Fresh monitoring started (saved incident .json files are preserved).",
+            bg=THEME["ok_bg"],
+            fg="#86efac",
+            ms=4000,
         )
 
     def _on_open_logs(self) -> None:

@@ -688,6 +688,41 @@ class TelemetryEngine:
             "User marked a system freeze (capturing -30s / +10s incident window).",
         )
 
+    def reset_session(self) -> None:
+        """Clear in-memory monitoring buffers/counters and start fresh without deleting saved files."""
+        self._flush_csv()
+        with self._lock:
+            self.ring_buffer.clear()
+            self.latest_sample = None
+            self.sample_count = 0
+            self.usb_drop_count = 0
+            self.incident_count = 0
+            self._pending_usb_drop = False
+            self._pending_usb_details.clear()
+            self._pending_user_marker = False
+            self._active_capture = None
+            self._last_auto_incident_epoch = 0.0
+            self._prev_proc_io.clear()
+            self._prev_proc_ts = time.perf_counter()
+            self._last_proc_scan_ts = 0.0
+            self._cached_top_procs = (
+                "Idle",
+                "Idle",
+                "N/A",
+                {"disk": [], "cpu": [], "ram": []},
+            )
+        # Re-prime CPU percent so next sample starts cleanly
+        try:
+            psutil.cpu_percent(interval=None)
+        except Exception:
+            pass
+        self.event_bus.emit(
+            "SYSTEM",
+            "INFO",
+            "SessionReset",
+            "Monitoring session cleared & restarted (saved incident .json files preserved).",
+        )
+
     # --- Lifecycle ---
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
